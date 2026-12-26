@@ -32,8 +32,9 @@ internal object ChatHttp {
                 ""
             }
             val code = response.code
+            val retryAfter = response.header("Retry-After")?.trim()?.toLongOrNull()
             response.close()
-            throw ChatApiException(friendlyError(code, body), code)
+            throw ChatApiException(friendlyError(code, body), code, retryAfter)
         }
         return response
     }

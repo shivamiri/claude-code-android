@@ -13,13 +13,15 @@ android {
         applicationId = "com.claudecode.mobile"
         minSdk = 26
         targetSdk = 36
-        versionCode = 3
-        versionName = "1.2"
+        versionCode = 4
+        versionName = "1.3"
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
+            // Signed with the debug key so assembleRelease gives an installable APK.
+            signingConfig = signingConfigs.getByName("debug")
         }
     }
 

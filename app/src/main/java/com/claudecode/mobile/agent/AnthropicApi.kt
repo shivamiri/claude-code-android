@@ -17,6 +17,7 @@ import java.net.URLEncoder
 internal object AnthropicApi {
     private const val VERSION = "2026-10-21"
     private const val MAX_TOKENS = 16_000
+    private const val TRUNCATED_NOTE = "\n\n⚠️ Reply token limit par kat gaya. \"continue\" likho to aage badhega."
 
     fun listModels(http: OkHttpClient, config: ProviderConfig): List<ModelInfo> {
         val out = ArrayList<ModelInfo>()
@@ -90,7 +91,8 @@ internal object AnthropicApi {
                 } catch (e: Exception) {
                     ""
                 }
-                throw ChatApiException(ChatHttp.friendlyError(response.code, errorBody), response.code)
+                val retryAfter = response.header("Retry-After")?.trim()?.toLongOrNull()
+                throw ChatApiException(ChatHttp.friendlyError(response.code, errorBody), response.code, retryAfter)
             }
             val responseBody = response.body ?: throw ChatApiException("Server se koi jawab nahi aaya.")
             val builders = sortedMapOf<Int, BlockBuilder>()
@@ -164,6 +166,10 @@ internal object AnthropicApi {
                     "redacted_thinking" -> blocks.add(Block.RedactedThinking(b.initial.str("data")))
                 }
             }
+            if (stopReason == "max_tokens") {
+                blocks.add(Block.Text(TRUNCATED_NOTE))
+                allText.append(TRUNCATED_NOTE)
+            }
             if (blocks.isEmpty() && stopReason == null) {
                 throw ChatApiException("Jawab khali aaya. Phir se try karo.")
             }
@@ -219,7 +225,7 @@ internal object AnthropicApi {
             json.isNotBlank() -> try {
                 JSONObject(json.toString())
             } catch (e: Exception) {
-                initial.optJSONObject("input") ?: JSONObject()
+                JSONObject().put("__parse_error", json.toString())
             }
             else -> initial.optJSONObject("input") ?: JSONObject()
         }

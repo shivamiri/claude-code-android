@@ -9,9 +9,11 @@ import org.json.JSONObject
 class Settings(context: Context) {
 
     private val prefs = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
+    private val secrets = context.getSharedPreferences("settings_secrets", Context.MODE_PRIVATE)
 
     init {
         migrateLegacy()
+        migratePlaintextKeys()
     }
 
     /** "provider:<preset id>" or "custom". */
@@ -21,10 +23,21 @@ class Settings(context: Context) {
             prefs.edit().putString(KEY_ACTIVE, value).apply()
         }
 
-    fun keyFor(id: String): String = prefs.getString("key_$id", "") ?: ""
+    fun keyFor(id: String): String = SecretStore.decrypt(secrets.getString("key_$id", "") ?: "")
 
     fun setKeyFor(id: String, key: String) {
-        prefs.edit().putString("key_$id", key).apply()
+        if (key.isEmpty()) {
+            secrets.edit().remove("key_$id").apply()
+        } else {
+            val encrypted = SecretStore.encrypt(key)
+            if (encrypted.isEmpty()) {
+                secrets.edit().remove("key_$id").apply()
+            } else {
+                secrets.edit().putString("key_$id", encrypted).apply()
+            }
+        }
+        // Never keep a plaintext copy in the old prefs file.
+        if (prefs.contains("key_$id")) prefs.edit().remove("key_$id").apply()
     }
 
     fun modelFor(id: String): String = prefs.getString("model_$id", "") ?: ""
@@ -126,7 +139,33 @@ class Settings(context: Context) {
             editor.putString("model_anthropic", legacyModel.ifBlank { DEFAULT_ANTHROPIC_MODEL })
             editor.putString(KEY_ACTIVE, "provider:anthropic")
         }
+        editor.remove("api_key")
         editor.apply()
+    }
+
+    /** Encrypts API keys left in plaintext by older versions, then removes the plaintext copies. */
+    private fun migratePlaintextKeys() {
+        val editor = prefs.edit()
+        var changed = false
+        for ((name, value) in prefs.all) {
+            if (name == "api_key") {
+                if (value is String && value.isNotEmpty() && secrets.getString("key_anthropic", null) == null) {
+                    val encrypted = SecretStore.encrypt(value)
+                    if (encrypted.isNotEmpty()) secrets.edit().putString("key_anthropic", encrypted).apply()
+                }
+                editor.remove(name)
+                changed = true
+                continue
+            }
+            if (!name.startsWith("key_") || value !is String) continue
+            if (value.isNotEmpty() && secrets.getString(name, null) == null) {
+                val encrypted = SecretStore.encrypt(value)
+                if (encrypted.isNotEmpty()) secrets.edit().putString(name, encrypted).apply()
+            }
+            editor.remove(name)
+            changed = true
+        }
+        if (changed) editor.apply()
     }
 
     companion object {

@@ -1,29 +1,27 @@
 package com.claudecode.mobile.ui
 
 import android.app.Application
-import android.os.Handler
-import android.os.Looper
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import com.claudecode.mobile.agent.AgentEngine
-import com.claudecode.mobile.agent.AgentEvents
-import com.claudecode.mobile.agent.AgentTools
+import com.claudecode.mobile.agent.AgentRunBus
+import com.claudecode.mobile.agent.AgentRunService
 import com.claudecode.mobile.agent.Block
-import com.claudecode.mobile.agent.ChatApiException
 import com.claudecode.mobile.agent.ChatClient
 import com.claudecode.mobile.agent.ChatMessage
 import com.claudecode.mobile.agent.ModelInfo
+import com.claudecode.mobile.agent.PendingApproval
+import com.claudecode.mobile.agent.RunEvent
 import com.claudecode.mobile.agent.Workspace
 import com.claudecode.mobile.data.ApiKind
+import com.claudecode.mobile.data.ChatStore
 import com.claudecode.mobile.data.ProviderConfig
 import com.claudecode.mobile.data.Providers
 import com.claudecode.mobile.data.Settings
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -37,7 +35,8 @@ data class ChatItem(
     val toolName: String = "",
     val toolInput: String = "",
     val toolResult: String = "",
-    val toolStatus: ToolStatus = ToolStatus.RUNNING
+    val toolStatus: ToolStatus = ToolStatus.RUNNING,
+    val interrupted: Boolean = false
 )
 
 data class ChatUiState(
@@ -48,19 +47,18 @@ data class ChatUiState(
 
 class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
+    private val app = application
     private val settings = Settings(application)
     val workspace = Workspace(application)
     private val client = ChatClient()
-    private val engine = AgentEngine(AgentTools(workspace), client, workspace.root.absolutePath)
 
-    /** Full conversation history, provider-neutral. Only touched on the main thread. */
-    private val apiMessages = mutableListOf<ChatMessage>()
-    private val main = Handler(Looper.getMainLooper())
+    /** UI-only mapping and run state. Saved history lives in ChatStore (filesDir/chat.json). */
     private val toolItemIds = mutableMapOf<String, String>()
     private var activeAssistantId: String? = null
     private var idCounter = 0L
-    private var runId = 0
-    private var job: Job? = null
+    private var lastUserMessage = ""
+    private val deltaBuffer = StringBuilder()
+    private var flushScheduled = false
 
     var uiState by mutableStateOf(ChatUiState())
         private set
@@ -68,8 +66,163 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     var activeConfig by mutableStateOf(settings.activeConfig())
         private set
 
+    var pendingApproval by mutableStateOf<PendingApproval?>(null)
+        private set
+
+    // ---------- Settings drafts (hoisted so typed input survives tab switches) ----------
+
+    var draftProviderId by mutableStateOf(Providers.ALL.first().id)
+    var draftProviderKey by mutableStateOf("")
+    var draftProviderModel by mutableStateOf("")
+    var draftCustomName by mutableStateOf("")
+    var draftCustomUrl by mutableStateOf("")
+    var draftCustomKind by mutableStateOf(ApiKind.OPENAI)
+    var draftCustomKey by mutableStateOf("")
+    var draftCustomModel by mutableStateOf("")
+
     val hasApiKey: Boolean
         get() = activeConfig.apiKey.isNotBlank()
+
+    init {
+        initDrafts()
+        restoreChat()
+        observeBus()
+    }
+
+    private fun initDrafts() {
+        val preset = Providers.find(activePresetId().orEmpty()) ?: Providers.ALL.first()
+        draftProviderId = preset.id
+        draftProviderKey = settings.keyFor(preset.id)
+        draftProviderModel = settings.modelFor(preset.id)
+        draftCustomName = settings.customName
+        draftCustomUrl = settings.customUrl
+        draftCustomKind = settings.customKind
+        draftCustomKey = settings.keyFor(Providers.CUSTOM_ID)
+        draftCustomModel = settings.modelFor(Providers.CUSTOM_ID)
+    }
+
+    /** Loads the saved history and marks an interrupted run so the user can Continue. */
+    private fun restoreChat() {
+        val stored = ChatStore.load(app)
+        lastUserMessage = stored.lastUser
+        val restored = ArrayList<ChatItem>()
+        for (msg in stored.messages) {
+            if (msg.role == "assistant") {
+                for (b in msg.blocks) {
+                    when (b) {
+                        is Block.Text -> if (b.text.isNotEmpty()) {
+                            restored.add(ChatItem(nextId(), ItemKind.ASSISTANT, text = b.text))
+                        }
+                        is Block.ToolUse -> {
+                            val itemId = nextId()
+                            toolItemIds[b.id] = itemId
+                            restored.add(
+                                ChatItem(
+                                    id = itemId,
+                                    kind = ItemKind.TOOL,
+                                    toolName = b.name,
+                                    toolInput = compactJson(b.input),
+                                    toolStatus = ToolStatus.RUNNING
+                                )
+                            )
+                        }
+                        else -> Unit
+                    }
+                }
+            } else {
+                for (b in msg.blocks) {
+                    when (b) {
+                        is Block.Text -> if (b.text.isNotEmpty()) {
+                            restored.add(ChatItem(nextId(), ItemKind.USER, text = b.text))
+                        }
+                        is Block.ToolResult -> {
+                            val itemId = toolItemIds.remove(b.id)
+                            if (itemId != null) {
+                                val idx = restored.indexOfFirst { it.id == itemId }
+                                if (idx >= 0) {
+                                    restored[idx] = restored[idx].copy(
+                                        toolResult = b.content,
+                                        toolStatus = if (b.isError) ToolStatus.ERROR else ToolStatus.DONE
+                                    )
+                                }
+                            } else {
+                                restored.add(
+                                    ChatItem(
+                                        id = nextId(),
+                                        kind = ItemKind.TOOL,
+                                        toolName = b.name,
+                                        toolInput = "",
+                                        toolResult = b.content,
+                                        toolStatus = if (b.isError) ToolStatus.ERROR else ToolStatus.DONE
+                                    )
+                                )
+                            }
+                        }
+                        else -> Unit
+                    }
+                }
+            }
+        }
+        val stillRunning = AgentRunBus.running.value
+        if (stored.running && !stillRunning) {
+            for (i in restored.indices) {
+                val it = restored[i]
+                if (it.kind == ItemKind.TOOL && it.toolStatus == ToolStatus.RUNNING) {
+                    restored[i] = it.copy(toolStatus = ToolStatus.STOPPED)
+                }
+            }
+            val last = restored.lastOrNull()
+            if (last != null && last.kind == ItemKind.ASSISTANT) {
+                restored[restored.lastIndex] = last.copy(interrupted = true)
+            } else {
+                restored.add(ChatItem(nextId(), ItemKind.ASSISTANT, interrupted = true))
+            }
+        }
+        uiState = uiState.copy(items = restored, isRunning = stillRunning)
+    }
+
+    private fun observeBus() {
+        viewModelScope.launch {
+            AgentRunBus.events.collect { event ->
+                when (event) {
+                    is RunEvent.TextDelta -> onTextDelta(event.delta)
+                    is RunEvent.ToolStart -> onToolStart(event.id, event.name, event.inputJson)
+                    is RunEvent.ToolEnd -> onToolEnd(event.id, event.result, event.isError)
+                    is RunEvent.Error -> {
+                        flushDeltas()
+                        activeAssistantId = null
+                        addError(event.message)
+                    }
+                    is RunEvent.Done -> {
+                        flushDeltas()
+                        activeAssistantId = null
+                        pendingApproval = null
+                        toolItemIds.clear()
+                        uiState = uiState.copy(
+                            items = uiState.items.map {
+                                if (it.kind == ItemKind.TOOL && it.toolStatus == ToolStatus.RUNNING) {
+                                    it.copy(toolStatus = ToolStatus.STOPPED)
+                                } else {
+                                    it
+                                }
+                            },
+                            isRunning = false
+                        )
+                    }
+                }
+            }
+        }
+        viewModelScope.launch {
+            AgentRunBus.running.collect { running ->
+                if (uiState.isRunning != running) {
+                    uiState = uiState.copy(isRunning = running)
+                }
+            }
+        }
+        viewModelScope.launch {
+            AgentRunBus.approval.collect { pendingApproval = it }
+        }
+    }
 
     // ---------- Settings ----------
 
@@ -90,6 +243,26 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     fun customModel(): String = settings.modelFor(Providers.CUSTOM_ID)
 
+    /** Switches the provider chip and loads that provider's saved key/model into the drafts. */
+    fun selectDraftProvider(id: String) {
+        val preset = Providers.find(id) ?: return
+        draftProviderId = preset.id
+        draftProviderKey = settings.keyFor(preset.id)
+        draftProviderModel = settings.modelFor(preset.id)
+    }
+
+    fun clearProviderKeyDraft() {
+        settings.setKeyFor(draftProviderId, "")
+        draftProviderKey = ""
+        activeConfig = settings.activeConfig()
+    }
+
+    fun clearCustomKeyDraft() {
+        settings.setKeyFor(Providers.CUSTOM_ID, "")
+        draftCustomKey = ""
+        activeConfig = settings.activeConfig()
+    }
+
     fun saveProvider(providerId: String, key: String, model: String) {
         settings.setKeyFor(providerId, key.trim())
         settings.setModelFor(providerId, model.trim())
@@ -100,7 +273,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     fun saveCustom(name: String, url: String, kind: ApiKind, key: String, model: String) {
         settings.customName = name.trim()
         settings.customKind = kind
-        settings.customUrl = Providers.normalizeBase(kind, url, "")
+        val base = Providers.normalizeBase(kind, url, "")
+        settings.customUrl = base
+        draftCustomUrl = base
         settings.setKeyFor(Providers.CUSTOM_ID, key.trim())
         settings.setModelFor(Providers.CUSTOM_ID, model.trim())
         settings.active = "custom"
@@ -109,6 +284,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     suspend fun fetchModels(config: ProviderConfig): List<ModelInfo> =
         withContext(Dispatchers.IO) { client.fetchModels(config) }
+
+    /** Sends one small request with the given config; errors carry the provider's message. */
+    suspend fun testConnection(config: ProviderConfig): String =
+        withContext(Dispatchers.IO) { client.testConnection(config) }
 
     /** Saved model list for a provider id (or [Providers.CUSTOM_ID]). */
     fun modelsFor(providerId: String): List<ModelInfo> = settings.catalogFor(providerId)
@@ -140,117 +319,49 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun send() {
-        val text = uiState.input.trim()
+        sendText(uiState.input)
+    }
+
+    /** Starts a run for [raw]. Every run goes through AgentRunService (one code path). */
+    fun sendText(raw: String) {
+        val text = raw.trim()
         if (text.isEmpty() || uiState.isRunning) return
         val config = settings.activeConfig()
         if (config.apiKey.isBlank()) {
-            uiState = uiState.copy(
-                items = uiState.items + ChatItem(nextId(), ItemKind.ERROR, text = "Pehle Settings tab kholo aur apni API key daalo.")
-            )
+            addError("Pehle Settings tab kholo aur apni API key daalo.")
             return
         }
         if (config.model.isBlank()) {
-            uiState = uiState.copy(
-                items = uiState.items + ChatItem(nextId(), ItemKind.ERROR, text = "Pehle Settings tab mein model select karo.")
-            )
+            addError("Pehle Settings tab mein model select karo.")
             return
         }
-
-        val myRun = ++runId
+        flushNow()
+        activeAssistantId = null
+        lastUserMessage = text
         uiState = uiState.copy(
-            items = uiState.items + ChatItem(nextId(), ItemKind.USER, text = text),
+            items = uiState.items.map { if (it.interrupted) it.copy(interrupted = false) else it } +
+                ChatItem(nextId(), ItemKind.USER, text = text),
             input = "",
             isRunning = true
         )
-        activeAssistantId = null
-
-        val events = object : AgentEvents {
-            override fun onTextDelta(delta: String) = post(myRun) {
-                val active = activeAssistantId
-                if (active == null) {
-                    val newId = nextId()
-                    activeAssistantId = newId
-                    uiState = uiState.copy(items = uiState.items + ChatItem(newId, ItemKind.ASSISTANT, text = delta))
-                } else {
-                    uiState = uiState.copy(
-                        items = uiState.items.map { if (it.id == active) it.copy(text = it.text + delta) else it }
-                    )
-                }
-            }
-
-            override fun onToolStart(id: String, name: String, inputJson: String) = post(myRun) {
-                activeAssistantId = null
-                val itemId = nextId()
-                toolItemIds[id] = itemId
-                uiState = uiState.copy(
-                    items = uiState.items + ChatItem(
-                        id = itemId,
-                        kind = ItemKind.TOOL,
-                        toolName = name,
-                        toolInput = inputJson,
-                        toolStatus = ToolStatus.RUNNING
-                    )
-                )
-            }
-
-            override fun onToolEnd(id: String, result: String, isError: Boolean) = post(myRun) {
-                val itemId = toolItemIds.remove(id) ?: return@post
-                uiState = uiState.copy(
-                    items = uiState.items.map {
-                        if (it.id == itemId) {
-                            it.copy(
-                                toolResult = result,
-                                toolStatus = if (isError) ToolStatus.ERROR else ToolStatus.DONE
-                            )
-                        } else {
-                            it
-                        }
-                    }
-                )
-            }
-        }
-
-        job = viewModelScope.launch {
-            try {
-                engine.run(config, apiMessages, text, events)
-            } catch (e: CancellationException) {
-                // stop() already updated the UI
-            } catch (e: ChatApiException) {
-                post(myRun) {
-                    activeAssistantId = null
-                    uiState = uiState.copy(
-                        items = uiState.items + ChatItem(nextId(), ItemKind.ERROR, text = e.message ?: "API error")
-                    )
-                }
-            } catch (e: Exception) {
-                post(myRun) {
-                    activeAssistantId = null
-                    uiState = uiState.copy(
-                        items = uiState.items + ChatItem(
-                            nextId(),
-                            ItemKind.ERROR,
-                            text = "Kuch galat ho gaya: ${e.message ?: e.javaClass.simpleName}"
-                        )
-                    )
-                }
-            } finally {
-                if (myRun == runId) {
-                    post(myRun) {
-                        activeAssistantId = null
-                        uiState = uiState.copy(isRunning = false)
-                    }
-                }
-            }
+        try {
+            AgentRunService.start(app, text)
+        } catch (e: Exception) {
+            uiState = uiState.copy(isRunning = false)
+            addError("Background run shuru nahi hua: ${e.message ?: e.javaClass.simpleName}")
         }
     }
 
     fun stop() {
         if (!uiState.isRunning) return
-        runId++
-        client.cancel()
-        job?.cancel()
+        try {
+            AgentRunService.stop(app, clear = false)
+        } catch (_: Exception) {
+        }
         toolItemIds.clear()
         activeAssistantId = null
+        flushNow()
+        pendingApproval = null
         uiState = uiState.copy(
             items = uiState.items.map {
                 if (it.kind == ItemKind.TOOL && it.toolStatus == ToolStatus.RUNNING) {
@@ -263,25 +374,117 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
+    fun answerApproval(id: String, allow: Boolean) {
+        AgentRunBus.answerApproval(id, allow)
+    }
+
+    /** Re-sends the last user message after an interrupted run. */
+    fun continueLast() {
+        val text = lastUserMessage.ifBlank {
+            uiState.items.lastOrNull { it.kind == ItemKind.USER }?.text.orEmpty()
+        }
+        if (text.isBlank()) return
+        sendText(text)
+    }
+
     fun newChat() {
-        if (uiState.isRunning) stop()
-        runId++
-        job = null
-        apiMessages.clear()
+        if (uiState.isRunning) {
+            try {
+                AgentRunService.stop(app, clear = true)
+            } catch (_: Exception) {
+                ChatStore.clear(app)
+            }
+        } else {
+            ChatStore.clear(app)
+        }
+        deltaBuffer.clear()
+        flushScheduled = false
         toolItemIds.clear()
         activeAssistantId = null
+        lastUserMessage = ""
+        pendingApproval = null
         uiState = ChatUiState()
     }
 
-    private fun post(forRun: Int, block: () -> Unit) {
-        main.post {
-            if (forRun == runId) block()
+    // ---------- Event rendering (buffered ~50 ms so streaming stays smooth) ----------
+
+    private fun onTextDelta(delta: String) {
+        deltaBuffer.append(delta)
+        if (!flushScheduled) {
+            flushScheduled = true
+            viewModelScope.launch {
+                delay(50)
+                flushDeltas()
+            }
         }
+    }
+
+    private fun flushDeltas() {
+        flushScheduled = false
+        if (deltaBuffer.isEmpty()) return
+        val delta = deltaBuffer.toString()
+        deltaBuffer.clear()
+        val active = activeAssistantId
+        if (active == null) {
+            val newId = nextId()
+            activeAssistantId = newId
+            uiState = uiState.copy(items = uiState.items + ChatItem(newId, ItemKind.ASSISTANT, text = delta))
+        } else {
+            uiState = uiState.copy(
+                items = uiState.items.map { if (it.id == active) it.copy(text = it.text + delta) else it }
+            )
+        }
+    }
+
+    private fun flushNow() {
+        flushDeltas()
+    }
+
+    private fun onToolStart(id: String, name: String, inputJson: String) {
+        flushNow()
+        activeAssistantId = null
+        val itemId = nextId()
+        toolItemIds[id] = itemId
+        uiState = uiState.copy(
+            items = uiState.items + ChatItem(
+                id = itemId,
+                kind = ItemKind.TOOL,
+                toolName = name,
+                toolInput = inputJson,
+                toolStatus = ToolStatus.RUNNING
+            )
+        )
+    }
+
+    private fun onToolEnd(id: String, result: String, isError: Boolean) {
+        val itemId = toolItemIds.remove(id) ?: return
+        uiState = uiState.copy(
+            items = uiState.items.map {
+                if (it.id == itemId) {
+                    it.copy(
+                        toolResult = result,
+                        toolStatus = if (isError) ToolStatus.ERROR else ToolStatus.DONE
+                    )
+                } else {
+                    it
+                }
+            }
+        )
+    }
+
+    private fun addError(message: String) {
+        uiState = uiState.copy(items = uiState.items + ChatItem(nextId(), ItemKind.ERROR, text = message))
+    }
+
+    private fun compactJson(input: org.json.JSONObject): String {
+        val s = input.toString()
+        return if (s.length > 400) s.take(400) + "…" else s
     }
 
     private fun nextId(): String = "i${++idCounter}"
 
     override fun onCleared() {
+        // Do not stop the run here: the foreground service keeps it alive in the background.
         client.cancel()
         super.onCleared()
     }

@@ -20,7 +20,7 @@ Workspace folder: `Android/data/com.claudecode.mobile/files/workspace`
 2. App kholo -> Settings -> Section 1 mein provider select karo -> key paste karo -> "Models fetch karo" -> model select karo -> Save karo.
    Chat screen mein title ke neeche model name par tap karo -> model switch kar sakte ho (saved models ki list se, search ke saath).
 3. Custom endpoint ke liye Section 2 bharo: name, URL, API type, key -> models fetch karo -> Save karo.
-4. Key phone par app ke private storage mein rehti hai. Chat mein ya kisi file mein key na daalo.
+4. API keys phone par Android Keystore (AES-GCM) se encrypted save hoti hain. Purani plaintext keys pehle launch par encrypt ho jaati hain. Chat mein ya kisi file mein key na daalo.
 
 ## Build kaise kare
 
@@ -40,8 +40,10 @@ adb install app/build/outputs/apk/debug/app-debug.apk
 
 ## Limits
 
-- `run_command` Android ke chhote `sh` shell mein chalta hai (20 second timeout). Har command available nahi hoti. Python/Node/git shayad phone par na ho.
-- App sirf apne workspace folder mein kaam karta hai, phone ki baaki files nahi chhuti.
-- Chat history sirf app khuli rehne tak rehti hai. New chat (+) se saaf hoti hai.
+- `run_command` Android ke chhote `sh` shell mein chalta hai (20 second timeout). Sirf allowlisted commands (ls, cat, head, tail, grep, find, wc, mkdir, cp, mv, rm, echo + shell builtins) chalti hain. Absolute path, `..`, `~` aur `$HOME` band hain.
+- `delete_file` file ko workspace ke `.trash/<timestamp>/` folder mein bhejta hai. File ko hamesha ke liye delete nahi karta.
+- `delete_file`, `run_command` aur maujooda file par `write_file` se pehle chat mein Allow / Deny card aata hai.
+- Agent run foreground service me chalta hai, isliye app background me jaane par bhi turn poora hota hai. "Agent working" notification dikhti hai.
+- Chat history `filesDir/chat.json` mein save hoti hai. App band ho jaye to chat wapas milti hai; adhoora reply "Continue" button se phir chalu kar sakte ho. New chat (+) saved chat bhi mita deta hai.
 - API calls ka kharcha aapke chosen provider ke account se hota hai.
 - Anthropic par thinking blocks aur prompt caching jaisi Claude-specific cheezein hain; baaki providers normal chat + tools use karte hain.

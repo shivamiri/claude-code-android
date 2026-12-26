@@ -149,7 +149,8 @@ internal object GeminiApi {
                 } catch (e: Exception) {
                     ""
                 }
-                throw ChatApiException(ChatHttp.friendlyError(response.code, errorBody), response.code)
+                val retryAfter = response.header("Retry-After")?.trim()?.toLongOrNull()
+                throw ChatApiException(ChatHttp.friendlyError(response.code, errorBody), response.code, retryAfter)
             }
             val responseBody = response.body ?: throw ChatApiException("Server se koi jawab nahi aaya.")
             val text = StringBuilder()
@@ -210,6 +211,11 @@ internal object GeminiApi {
             val blocks = ArrayList<Block>()
             if (text.isNotEmpty()) blocks.add(Block.Text(text.toString(), textSignature))
             blocks.addAll(toolUses)
+            if (finishReason == "MAX_TOKENS" && blocks.isNotEmpty()) {
+                val note = "\n\n⚠️ Reply token limit par kat gaya. \"continue\" likho to aage badhega."
+                blocks.add(Block.Text(note))
+                text.append(note)
+            }
             if (blocks.isEmpty()) {
                 when (finishReason) {
                     "MAX_TOKENS" -> throw ChatApiException("Model ne token limit mein jawab poora nahi kiya. Chhota sawal try karo.")

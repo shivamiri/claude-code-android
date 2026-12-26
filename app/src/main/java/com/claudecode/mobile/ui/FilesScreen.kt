@@ -1,5 +1,6 @@
 package com.claudecode.mobile.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -17,6 +18,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -54,13 +56,14 @@ import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun FilesScreen(workspace: Workspace, modifier: Modifier = Modifier) {
+fun FilesScreen(workspace: Workspace, refreshTrigger: Int = 0, modifier: Modifier = Modifier) {
     var currentDir by rememberSaveable { mutableStateOf("") }
     var openFile by remember { mutableStateOf<String?>(null) }
     var entries by remember { mutableStateOf(listOf<WorkspaceEntry>()) }
     var refreshKey by remember { mutableIntStateOf(0) }
 
-    LaunchedEffect(currentDir, refreshKey) {
+    // Reloads on tab entry, folder change, manual refresh, and after an agent tool step that writes.
+    LaunchedEffect(currentDir, refreshKey, refreshTrigger) {
         entries = withContext(Dispatchers.IO) {
             runCatching { workspace.listEntries(currentDir) }.getOrDefault(emptyList())
         }
@@ -73,6 +76,10 @@ fun FilesScreen(workspace: Workspace, modifier: Modifier = Modifier) {
             refreshKey++
         }
         return
+    }
+
+    BackHandler(enabled = currentDir.isNotEmpty()) {
+        currentDir = parentOf(currentDir)
     }
 
     Column(modifier.fillMaxSize()) {
@@ -158,11 +165,50 @@ private fun FileViewerScreen(workspace: Workspace, path: String, onBack: () -> U
     var error by remember { mutableStateOf<String?>(null) }
     var editing by remember { mutableStateOf(false) }
     var notice by remember { mutableStateOf<String?>(null) }
+    var pendingBack by remember { mutableStateOf(false) }
 
     LaunchedEffect(path) {
         val result = withContext(Dispatchers.IO) { runCatching { workspace.readWholeText(path) } }
         result.onSuccess { content = it }.onFailure { error = it.message ?: "File padhi nahi ja saki" }
         loaded = true
+    }
+
+    fun save(exitAfter: Boolean) {
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching { workspace.writeFile(path, content) }
+            }
+            result
+                .onSuccess {
+                    editing = false
+                    notice = "Save ho gaya"
+                    if (exitAfter) onBack()
+                }
+                .onFailure { notice = "Save nahi hua: ${it.message}" }
+        }
+    }
+
+    fun requestBack() {
+        if (editing) pendingBack = true else onBack()
+    }
+
+    BackHandler { requestBack() }
+
+    if (pendingBack) {
+        AlertDialog(
+            onDismissRequest = { pendingBack = false },
+            title = { Text("Changes save karein?") },
+            text = { Text("Edit kiye hue changes save karein ya discard karein?") },
+            confirmButton = {
+                TextButton(onClick = { pendingBack = false; save(exitAfter = true) }) { Text("Save") }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(onClick = { pendingBack = false; editing = false; onBack() }) { Text("Discard") }
+                    TextButton(onClick = { pendingBack = false }) { Text("Cancel") }
+                }
+            }
+        )
     }
 
     Column(Modifier.fillMaxSize()) {
@@ -171,23 +217,14 @@ private fun FileViewerScreen(workspace: Workspace, path: String, onBack: () -> U
                 Text(path, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 15.sp)
             },
             navigationIcon = {
-                IconButton(onClick = onBack) {
+                IconButton(onClick = { requestBack() }) {
                     Icon(Icons.Default.ArrowBack, contentDescription = "Back")
                 }
             },
             actions = {
                 if (loaded && error == null) {
                     if (editing) {
-                        TextButton(onClick = {
-                            scope.launch {
-                                val result = withContext(Dispatchers.IO) {
-                                    runCatching { workspace.writeFile(path, content) }
-                                }
-                                result
-                                    .onSuccess { editing = false; notice = "Save ho gaya" }
-                                    .onFailure { notice = "Save nahi hua: ${it.message}" }
-                            }
-                        }) { Text("Save") }
+                        TextButton(onClick = { save(exitAfter = false) }) { Text("Save") }
                     } else {
                         TextButton(onClick = { editing = true; notice = null }) { Text("Edit") }
                     }

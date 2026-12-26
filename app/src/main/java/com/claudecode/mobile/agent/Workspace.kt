@@ -144,20 +144,38 @@ class Workspace(context: Context) {
         return "Edit ho gaya: ${relative(file)} ($occurrences match badle)"
     }
 
+    /** Moves the file to <workspace>/.trash/<timestamp>/ instead of deleting it for good. */
     fun deleteFile(path: String): String {
         val file = resolve(path)
         if (!file.exists()) throw ToolError("File nahi mili: $path")
         if (file.isDirectory) throw ToolError("Ye folder hai, file nahi. Folders delete nahi hote: $path")
-        if (!file.delete()) throw ToolError("File delete nahi ho payi: $path")
-        return "Delete ho gayi: ${relative(file)}"
+        val rel = relative(file)
+        val stamp = System.currentTimeMillis().toString()
+        val trashDir = File(File(canonicalRoot, ".trash"), stamp)
+        val target = File(trashDir, rel)
+        target.parentFile?.mkdirs()
+        val moved = file.renameTo(target) || run {
+            try {
+                file.copyTo(target, overwrite = true)
+                file.delete()
+            } catch (_: Exception) {
+                false
+            }
+        }
+        if (!moved) throw ToolError("File trash me nahi bheji ja payi: $path")
+        return "Delete ho gayi: $rel (trash me: .trash/$stamp/$rel)"
     }
 
     fun runCommand(command: String): String {
         if (command.isBlank()) throw ToolError("Command khali hai.")
+        validateCommand(command)
         val process = ProcessBuilder("sh", "-c", command)
             .directory(canonicalRoot)
             .redirectErrorStream(true)
-            .apply { environment()["HOME"] = canonicalRoot.path }
+            .apply {
+                environment()["HOME"] = canonicalRoot.path
+                environment()["PATH"] = "/system/bin:/vendor/bin:/product/bin:/system/xbin"
+            }
             .start()
 
         val out = StringBuilder()
@@ -193,6 +211,137 @@ class Workspace(context: Context) {
         return "exit_code: $exitCode\n" + (if (output.isEmpty()) "(no output)" else output) + tail
     }
 
+    /**
+     * run_command hardening: only workspace-relative paths, no "..", "~", $HOME or absolute paths,
+     * no command substitution, and only allowlisted commands/builtins.
+     */
+    private fun validateCommand(command: String) {
+        if (command.contains("..")) throw ToolError("'..' path band hai. Workspace ke andar relative path use karo.")
+        if (command.contains('~')) throw ToolError("'~' (home) path band hai. Workspace ke andar relative path use karo.")
+        if (command.contains("\$HOME") || command.contains("\${HOME}")) {
+            throw ToolError("\$HOME use karna band hai. Workspace ke andar relative path use karo.")
+        }
+        if (command.contains('`') || command.contains("\$(") || command.contains("$'") || command.contains("$\"")) {
+            throw ToolError("Command substitution (\$(...) ya backticks) allowed nahi hai.")
+        }
+        if (ABSOLUTE_PATH.containsMatchIn(command)) {
+            throw ToolError("Absolute path band hai. Sirf workspace ke andar relative path use karo.")
+        }
+        val segments = splitSegments(command)
+        if (segments.none { it.isNotBlank() }) throw ToolError("Command khali hai.")
+        for (segment in segments) {
+            val tokens = tokenize(segment)
+            if (tokens.isEmpty()) continue
+            for (token in tokens) {
+                if (TOKEN_ABSOLUTE_PATH.containsMatchIn(token)) {
+                    throw ToolError("Absolute path band hai. Sirf workspace ke andar relative path use karo.")
+                }
+                if (token == "~" || token.startsWith("~/") || token.contains("..")) {
+                    throw ToolError("Workspace ke bahar ka path band hai: $token")
+                }
+            }
+            var index = 0
+            while (index < tokens.size && ENV_ASSIGN.matches(tokens[index])) index++
+            if (index >= tokens.size) continue
+            val name = tokens[index]
+            if (name.contains('/')) throw ToolError("Command ko path se nahi, sirf naam se chalao: $name")
+            if (name !in ALLOWED_COMMANDS) {
+                throw ToolError("Ye command allowed nahi hai: $name. Allowed commands: ${ALLOWED_COMMANDS.sorted().joinToString(", ")}")
+            }
+            val args = tokens.drop(index + 1)
+            if (name == "find" && args.any { it in FORBIDDEN_FIND_ARGS }) {
+                throw ToolError("find me -exec / -execdir / -ok allowed nahi hai.")
+            }
+            if (name == "cd") {
+                val target = args.firstOrNull()
+                if (target != null && target.contains(':')) throw ToolError("cd me ye path allowed nahi hai: $target")
+            }
+        }
+    }
+
+    /** Splits on ; && || | and newlines, ignoring separators inside quotes. */
+    private fun splitSegments(command: String): List<String> {
+        val out = ArrayList<String>()
+        val current = StringBuilder()
+        var quote: Char? = null
+        var i = 0
+        while (i < command.length) {
+            val c = command[i]
+            if (quote != null) {
+                current.append(c)
+                if (c == quote) quote = null
+                i++
+                continue
+            }
+            when {
+                c == '\'' || c == '"' -> {
+                    quote = c
+                    current.append(c)
+                    i++
+                }
+                c == ';' || c == '\n' -> {
+                    out.add(current.toString())
+                    current.clear()
+                    i++
+                }
+                c == '|' -> {
+                    out.add(current.toString())
+                    current.clear()
+                    if (i + 1 < command.length && command[i + 1] == '|') i++
+                    i++
+                }
+                c == '&' && i + 1 < command.length && command[i + 1] == '&' -> {
+                    out.add(current.toString())
+                    current.clear()
+                    i += 2
+                }
+                else -> {
+                    current.append(c)
+                    i++
+                }
+            }
+        }
+        out.add(current.toString())
+        return out
+    }
+
+    private fun tokenize(segment: String): List<String> {
+        val out = ArrayList<String>()
+        val current = StringBuilder()
+        var quote: Char? = null
+        var hasToken = false
+        for (c in segment) {
+            if (quote != null) {
+                if (c == quote) {
+                    quote = null
+                } else {
+                    current.append(c)
+                }
+                hasToken = true
+                continue
+            }
+            when {
+                c == '\'' || c == '"' -> {
+                    quote = c
+                    hasToken = true
+                }
+                c.isWhitespace() -> {
+                    if (hasToken) {
+                        out.add(current.toString())
+                        current.clear()
+                        hasToken = false
+                    }
+                }
+                else -> {
+                    current.append(c)
+                    hasToken = true
+                }
+            }
+        }
+        if (hasToken) out.add(current.toString())
+        return out
+    }
+
     private fun countOccurrences(text: String, needle: String): Int {
         var count = 0
         var from = 0
@@ -213,5 +362,15 @@ class Workspace(context: Context) {
         private const val MAX_EDITOR_BYTES = 300 * 1024L
         private const val MAX_OUTPUT_CHARS = 24_000
         private const val COMMAND_TIMEOUT_SECONDS = 20L
+
+        private val ABSOLUTE_PATH = Regex("(^|[\\s=<>|;&(])/")
+        private val TOKEN_ABSOLUTE_PATH = Regex("(^|[=<>:])/")
+        private val ENV_ASSIGN = Regex("^[A-Za-z_][A-Za-z0-9_]*=.*")
+
+        private val ALLOWED_COMMANDS = setOf(
+            "ls", "cat", "head", "tail", "grep", "find", "wc", "mkdir", "cp", "mv", "rm", "echo",
+            "printf", "pwd", "cd", "true", "false", "test", "[", "export", "unset", ":"
+        )
+        private val FORBIDDEN_FIND_ARGS = setOf("-exec", "-execdir", "-ok", "-okdir")
     }
 }

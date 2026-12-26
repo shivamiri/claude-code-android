@@ -29,6 +29,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Send
+import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.HorizontalDivider
@@ -47,6 +48,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -56,12 +58,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.claudecode.mobile.agent.ModelInfo
+import com.claudecode.mobile.agent.PendingApproval
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -71,10 +76,19 @@ fun ChatScreen(vm: ChatViewModel, onOpenSettings: () -> Unit, modifier: Modifier
     val listState = rememberLazyListState()
     val last = state.items.lastOrNull()
     var showModels by remember { mutableStateOf(false) }
+    val atBottom by remember {
+        derivedStateOf {
+            val info = listState.layoutInfo
+            val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: -1
+            info.totalItemsCount == 0 || lastVisible >= info.totalItemsCount - 1
+        }
+    }
 
-    LaunchedEffect(state.items.size, last?.text?.length, last?.toolResult?.length) {
-        if (state.items.isNotEmpty()) {
-            listState.animateScrollToItem(state.items.size - 1)
+    // Auto-scroll only when the list is already at the bottom, and jump instead of animating.
+    LaunchedEffect(state.items.size, last?.text?.length, last?.toolResult?.length, vm.pendingApproval?.id) {
+        if (state.items.isNotEmpty() && atBottom) {
+            val target = state.items.size - 1 + if (vm.pendingApproval != null) 1 else 0
+            listState.scrollToItem(target)
         }
     }
 
@@ -140,7 +154,12 @@ fun ChatScreen(vm: ChatViewModel, onOpenSettings: () -> Unit, modifier: Modifier
                 item { EmptyState() }
             }
             items(state.items, key = { it.id }) { item ->
-                ChatItemView(item, assistantName = active.name)
+                ChatItemView(item, assistantName = active.name, onContinue = vm::continueLast)
+            }
+            vm.pendingApproval?.let { approval ->
+                item(key = "approval_${approval.id}") {
+                    ApprovalCard(approval) { allow -> vm.answerApproval(approval.id, allow) }
+                }
             }
         }
 
@@ -279,7 +298,7 @@ private fun EmptyState() {
 }
 
 @Composable
-private fun ChatItemView(item: ChatItem, assistantName: String) {
+private fun ChatItemView(item: ChatItem, assistantName: String, onContinue: () -> Unit) {
     when (item.kind) {
         ItemKind.USER -> {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
@@ -311,6 +330,26 @@ private fun ChatItemView(item: ChatItem, assistantName: String) {
                     modifier = Modifier.padding(bottom = 3.dp)
                 )
                 MarkdownText(item.text)
+                if (item.interrupted) {
+                    Surface(
+                        color = SurfaceColor,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, Outline.copy(alpha = 0.6f)),
+                        modifier = Modifier.fillMaxWidth().padding(top = 6.dp)
+                    ) {
+                        Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                            Text(
+                                "Reply beech mein ruk gaya (app band ho gaya tha).",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = OnSurfaceVariant
+                            )
+                            TextButton(
+                                onClick = onContinue,
+                                contentPadding = PaddingValues(horizontal = 0.dp, vertical = 0.dp)
+                            ) { Text("Continue") }
+                        }
+                    }
+                }
             }
         }
 
@@ -339,6 +378,7 @@ private fun ChatItemView(item: ChatItem, assistantName: String) {
 
 @Composable
 private fun ToolCard(item: ChatItem) {
+    val clipboard = LocalClipboardManager.current
     var expanded by rememberSaveable(item.id) { mutableStateOf(false) }
     val statusLabel = when (item.toolStatus) {
         ToolStatus.RUNNING -> "chal raha hai…"
@@ -386,6 +426,12 @@ private fun ToolCard(item: ChatItem) {
             }
             if (expanded && item.toolResult.isNotBlank()) {
                 HorizontalDivider(color = Outline.copy(alpha = 0.5f), modifier = Modifier.padding(vertical = 8.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    TextButton(
+                        onClick = { clipboard.setText(AnnotatedString(item.toolResult)) },
+                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
+                    ) { Text("Copy", style = MaterialTheme.typography.labelSmall) }
+                }
                 SelectionContainer {
                     Text(
                         item.toolResult,
@@ -462,6 +508,7 @@ private fun InputBar(
 /** Shows plain text, with ``` code fences shown as monospace blocks. */
 @Composable
 fun MarkdownText(text: String, modifier: Modifier = Modifier) {
+    val clipboard = LocalClipboardManager.current
     val parts = remember(text) { text.split("```") }
     Column(modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
         parts.forEachIndexed { index, part ->
@@ -472,17 +519,25 @@ fun MarkdownText(text: String, modifier: Modifier = Modifier) {
                 val isInfo = info.isNotEmpty() && info.all { it.isLetterOrDigit() || it in "+#-_." }
                 val code = if (newline >= 0 && isInfo) part.substring(newline + 1) else part
                 Surface(color = CodeBg, shape = RoundedCornerShape(10.dp), modifier = Modifier.fillMaxWidth()) {
-                    SelectionContainer {
-                        Text(
-                            code.trimEnd(),
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 13.sp,
-                            lineHeight = 19.sp,
-                            color = Color(0xFFEDE6DC),
-                            modifier = Modifier
-                                .horizontalScroll(rememberScrollState())
-                                .padding(12.dp)
-                        )
+                    Column {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                            TextButton(
+                                onClick = { clipboard.setText(AnnotatedString(code.trimEnd())) },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                            ) { Text("Copy", style = MaterialTheme.typography.labelSmall) }
+                        }
+                        SelectionContainer {
+                            Text(
+                                code.trimEnd(),
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 13.sp,
+                                lineHeight = 19.sp,
+                                color = Color(0xFFEDE6DC),
+                                modifier = Modifier
+                                    .horizontalScroll(rememberScrollState())
+                                    .padding(start = 12.dp, end = 12.dp, bottom = 12.dp)
+                            )
+                        }
                     }
                 }
             } else {
@@ -492,6 +547,51 @@ fun MarkdownText(text: String, modifier: Modifier = Modifier) {
                         Text(plain, color = OnBg, fontSize = 15.sp, lineHeight = 22.sp)
                     }
                 }
+            }
+        }
+    }
+}
+
+/** In-chat approval card for destructive tools (delete_file, run_command, overwrite write_file). */
+@Composable
+private fun ApprovalCard(approval: PendingApproval, onAnswer: (Boolean) -> Unit) {
+    Surface(
+        color = SurfaceColor,
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(1.dp, Primary.copy(alpha = 0.7f)),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                "Permission chahiye",
+                style = MaterialTheme.typography.titleSmall,
+                color = OnBg,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(approval.toolName, fontFamily = FontFamily.Monospace, color = Primary, fontSize = 13.sp)
+            Text(
+                approval.inputJson,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 12.sp,
+                color = OnSurfaceVariant,
+                maxLines = 6,
+                overflow = TextOverflow.Ellipsis
+            )
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = { onAnswer(false) },
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(10.dp),
+                    colors = androidx.compose.material3.ButtonDefaults.buttonColors(
+                        containerColor = SurfaceHigh,
+                        contentColor = OnBg
+                    )
+                ) { Text("Deny") }
+                Button(
+                    onClick = { onAnswer(true) },
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(10.dp)
+                ) { Text("Allow") }
             }
         }
     }

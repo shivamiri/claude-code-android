@@ -147,7 +147,8 @@ internal object OpenAiApi {
                 } catch (e: Exception) {
                     ""
                 }
-                throw ChatApiException(ChatHttp.friendlyError(response.code, errorBody), response.code)
+                val retryAfter = response.header("Retry-After")?.trim()?.toLongOrNull()
+                throw ChatApiException(ChatHttp.friendlyError(response.code, errorBody), response.code, retryAfter)
             }
             val responseBody = response.body ?: throw ChatApiException("Server se koi jawab nahi aaya.")
             val text = StringBuilder()
@@ -207,6 +208,11 @@ internal object OpenAiApi {
                     )
                 )
             }
+            if (finishReason == "length" && blocks.isNotEmpty()) {
+                val note = "\n\n⚠️ Reply token limit par kat gaya. \"continue\" likho to aage badhega."
+                blocks.add(Block.Text(note))
+                text.append(note)
+            }
             if (blocks.isEmpty()) {
                 if (finishReason == "length") {
                     throw ChatApiException("Model ne token limit mein jawab poora nahi kiya. Chhota sawal try karo.")
@@ -223,7 +229,7 @@ internal object OpenAiApi {
         return try {
             JSONObject(trimmed)
         } catch (e: Exception) {
-            JSONObject().put("_raw", trimmed)
+            JSONObject().put("__parse_error", trimmed)
         }
     }
 

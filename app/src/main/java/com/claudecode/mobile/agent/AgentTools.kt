@@ -53,7 +53,7 @@ class AgentTools(private val workspace: Workspace) {
         ),
         ToolSpec(
             "delete_file",
-            "Delete one file from the workspace.",
+            "Move one file from the workspace to the workspace .trash folder. The result tells where the file went.",
             schema(props("path" to str("Relative file path.")), listOf("path"))
         ),
         ToolSpec(
@@ -63,9 +63,47 @@ class AgentTools(private val workspace: Workspace) {
         )
     )
 
+    /**
+     * Returns a short reason when this tool call needs user approval before it runs,
+     * or null for read-only tools and for write_file that creates a new file.
+     */
+    fun approvalReason(name: String, input: JSONObject): String? {
+        return when (name) {
+            "delete_file" -> "File delete hogi (trash me jayegi): ${input.optString("path")}"
+            "run_command" -> "Command chalegi: ${input.optString("command")}"
+            "write_file" -> {
+                val path = input.optString("path")
+                if (path.isBlank()) return null
+                try {
+                    val file = workspace.resolve(path)
+                    if (file.exists() && file.isFile) "Maujooda file overwrite hogi: $path" else null
+                } catch (e: ToolError) {
+                    null
+                }
+            }
+            else -> null
+        }
+    }
+
     /** Runs a tool. Returns (result text for the model, isError). */
     fun execute(name: String, input: JSONObject): Pair<String, Boolean> {
+        val rawResult = runTool(name, input)
+        val cut = if (rawResult.first.length > MAX_TOOL_RESULT_CHARS) {
+            rawResult.first.take(MAX_TOOL_RESULT_CHARS) + "\n... (result cut: bahut lamba tha)"
+        } else {
+            rawResult.first
+        }
+        return ("<<<TOOL_OUTPUT untrusted>>>\n$cut\n<<<END TOOL_OUTPUT>>>") to rawResult.second
+    }
+
+    private fun runTool(name: String, input: JSONObject): Pair<String, Boolean> {
         return try {
+            if (input.has("__parse_error")) {
+                throw ToolError(
+                    "Tool arguments JSON galat the, isliye parse nahi hue. Raw arguments: " +
+                        input.optString("__parse_error")
+                )
+            }
             val raw = when (name) {
                 "list_files" -> workspace.listTree(opt(input, "path", "."))
                 "read_file" -> workspace.readFile(
@@ -87,12 +125,7 @@ class AgentTools(private val workspace: Workspace) {
                 "run_command" -> workspace.runCommand(required(input, "command"))
                 else -> throw ToolError("Ye tool nahi hai: $name")
             }
-            val cut = if (raw.length > MAX_TOOL_RESULT_CHARS) {
-                raw.take(MAX_TOOL_RESULT_CHARS) + "\n... (result cut: bahut lamba tha)"
-            } else {
-                raw
-            }
-            cut to false
+            raw to false
         } catch (e: ToolError) {
             ("Error: ${e.message}") to true
         } catch (e: Exception) {
